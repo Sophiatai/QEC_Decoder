@@ -1,0 +1,384 @@
+from pathlib import Path
+import time
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.sparse import csr_matrix
+from bb_code_visualizer import BBCodeStructure, PRESETS, rref
+
+MODES = [
+    dict(name='Standard BP', alpha=1.0, scale=1.0, adaptive=False, color='red', style='--'),
+    dict(name='Scaling Only', alpha=1.0, scale=0.9, adaptive=False, color='orange', style='-.'),
+    dict(name='Adaptive Damping Only', alpha=0.9, scale=1.0, adaptive=True, color='blue', style=':'),
+    dict(name='Scaling + Adaptive Damping', alpha=0.9, scale=0.9, adaptive=True, color='green', style='-'),
+]
+
+
+def _create_output_path(method_name, extension, out=None):
+    output_dir = Path(out) if out is not None else Path(__file__).resolve().parent / 'results_bb_code' / BACKEND
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir / f'{method_name}.{extension}'
+
+
+def generate_error(code, p, rng):
+    # I=0, X=1, Z=2, Y=3；Y 同時含 X 與 Z 分量。
+    if not 0 <= p <= 1:
+        raise ValueError('p 必須介於 0 與 1')
+    error = rng.choice([0, 1, 2, 3], size=code.n_qubits, p=[1-p, p/3, p/3, p/3])
+    ex = ((error == 1) | (error == 3)).astype(int)
+    ez = ((error == 2) | (error == 3)).astype(int)
+    sx = np.asarray(code.H_Z @ ex % 2).ravel()
+    sz = np.asarray(code.H_X @ ez % 2).ravel()
+    return ex, ez, sx, sz
+
+
+# 修改此處即可切換解碼核心，不新增互動選項。
+BACKEND = 'c'  # python / native / c (native 保留原始 Python BP LLR)
+from decoders.bp_python import BBCodeDampedBP
+
+def make_decoder(H, p, max_iter, mode, track=None):
+    cls = BBCodeDampedBP
+    if BACKEND == 'native':
+        from decoders.native import NativeBP as cls
+    elif BACKEND == 'c':
+        from decoders.native import C_BP as cls
+    elif BACKEND != 'python':
+        raise ValueError('Unknown backend')
+    return cls(H, p, max_iter, mode['alpha'], mode['scale'], mode['adaptive'], track, mode.get('osd', False), mode.get('osd_sort', 'llr'))
+
+
+def logical_failure(code, ex, ez, cx, cz):
+    # 只在兩個 syndrome 都符合時呼叫。依賴完整且正確的 logical bases。
+    rx, rz = (ex + cx) % 2, (ez + cz) % 2
+    return bool(np.any(code.L_Z @ rx % 2) or np.any(code.L_X @ rz % 2))
+
+
+def finish_plot(fig, path, show):
+    fig.tight_layout()
+    fig.savefig(path, dpi=300, bbox_inches='tight')
+    print(f'圖片已儲存至：{path}')
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def run_method_1_trajectory_tracking(choice, p=0.09, max_iter=100, min_sign_changes=3, max_seeds=1000, out=None, show=True):
+    print(f'\n=== 方法一：LLR 震盪軌跡追蹤 [p={p}] ===')
+    code = BBCodeStructure(choice)
+    selected = None
+    # 每個 seed 先產生同一份 Pauli 樣本，再獨立檢查 X、Z。
+    for seed in range(max_seeds):
+        ex, ez, sx, sz = generate_error(code, p, np.random.default_rng(seed))
+        
+        # if sx.sum() + sz.sum() < 4: continue
+        
+        # 同一 seed 中 X 優先；只選標準 BP 失敗、優化 BP 成功的分量。
+        for component, H, L, error, syndrome in (('X', code.H_Z, code.L_Z, ex, sx), ('Z', code.H_X, code.L_X, ez, sz)):
+            if not syndrome.any(): continue
+            std = make_decoder(H, p, max_iter, MODES[0])
+            _, std_ok, _ = std.decode(syndrome, record_all=True)
+            if std_ok: continue
+            opt = make_decoder(H, p, max_iter, MODES[-1])
+            correction, opt_ok, _ = opt.decode(syndrome)
+            if not opt_ok: continue
+            # 優化 BP 的此分量還必須沒有 logical error。
+            if np.any(L @ ((error + correction) % 2) % 2): continue
+            histories = np.asarray(std.posterior_history)
+            for q in np.flatnonzero((error == 1) & (correction == 1)):
+                history = histories[:, q]
+                signs = np.sign(history)
+                signs = signs[signs != 0]
+                changes = np.count_nonzero(signs[1:] != signs[:-1])
+                if changes >= min_sign_changes:
+                    selected = (seed, component, H, syndrome.copy(), int(q), int(changes), error.copy(), L)
+                    break
+            if selected is not None: break
+        if selected is not None: break
+    if selected is None:
+        msg = f'前 {max_seeds} 個 seed 無符合案例；可增加搜尋數或調整震盪門檻，不代表優化無效。'
+        path = _create_output_path('method_1_llr_trajectory', 'md', out)
+        path.write_text('# 方法一：LLR 震盪軌跡追蹤\n\n'+msg+'\n', encoding='utf-8')
+        print(msg)
+        return
+    seed, component, H, syndrome, track, changes, error, L = selected
+    print(f'seed={seed}, component={component}, qubit={track}, syndrome weight={syndrome.sum()}, sign changes={changes}')
+    fig, ax = plt.subplots(figsize=(10, 6))
+    for mode in MODES:
+        decoder = make_decoder(H, p, max_iter, mode, track)
+        correction, success, iters = decoder.decode(syndrome)
+        status = ('Logical error' if np.any(L @ ((error+correction)%2) % 2) else 'Success') if success else 'Non-converged'
+        x = np.arange(1, len(decoder.llr_history)+1)
+        ax.plot(x, decoder.llr_history, label=f"{mode['name']} ({status}, {iters})", color=mode['color'], linestyle=mode['style'], linewidth=2)
+        if len(x):
+            ax.scatter(x[-1], decoder.llr_history[-1], color=mode['color'], s=20)
+    ax.axhline(0, color='black', linewidth=1)
+    ax.set(title=f'{component} component: Qubit {track} (p={p}, seed={seed})', xlabel='Iteration', ylabel='Posterior LLR')
+    ax.grid(alpha=0.4); ax.legend()
+    finish_plot(fig, _create_output_path('method_1_llr_trajectory', 'png', out), show)
+
+
+def make_samples(code, p, num_trials, seed, filtered=False):
+    if num_trials < 1 or (filtered and p == 0):
+        raise ValueError('num_trials 必須為正；p=0 不可篩選非零 syndrome')
+    rng = np.random.default_rng(seed)
+    samples = []
+    attempts = 0
+    while len(samples) < num_trials:
+        attempts += 1
+        if attempts > max(10000, num_trials*1000):
+            raise RuntimeError('有效樣本過少，請檢查 p 或篩選條件')
+        sample = generate_error(code, p, rng)
+        if filtered and not (sample[2].any() or sample[3].any()):
+            continue
+        samples.append(sample)
+    return samples
+
+
+def run_method_2_heatmap_scan(choice, p=0.09, num_trials=1000, max_iter=100,
+                              seed=2026, filtered=False, out=None, show=True):
+    print(f'\n=== 方法二：參數熱力圖 [p={p}, N={num_trials}, seed={seed}, filtered={filtered}] ===')
+    code = BBCodeStructure(choice)
+    samples = make_samples(code, p, num_trials, seed, filtered)
+    alpha_range = scale_range = np.round(np.linspace(0.6, 1.0, 5), 2)
+    # X/Z 未收斂率與整體失敗率分開統計。
+    rates = np.zeros((3, len(alpha_range), len(scale_range)))
+    for i, alpha in enumerate(alpha_range):
+        for j, scale in enumerate(scale_range):
+            mode = dict(alpha=alpha, scale=scale, adaptive=True)
+            dx = make_decoder(code.H_Z, p, max_iter, mode)
+            dz = make_decoder(code.H_X, p, max_iter, mode)
+            fx = fz = total_fail = 0
+            for ex, ez, sx, sz in samples:
+                cx, okx, _ = dx.decode(sx)
+                cz, okz, _ = dz.decode(sz)
+                fx += not okx; fz += not okz
+                total_fail += (not (okx and okz)) or logical_failure(code, ex, ez, cx, cz)
+            rates[:, i, j] = np.array([fx, fz, total_fail])/len(samples)
+            print(f'alpha={alpha:.2f}, scale={scale:.2f}: X={fx/num_trials:.1%}, Z={fz/num_trials:.1%}, total={total_fail/num_trials:.1%}')
+    best = np.unravel_index(np.argmin(rates[2]), rates[2].shape)
+    print(f'整體失敗率最低（同分取第一格）：alpha={alpha_range[best[0]]}, scale={scale_range[best[1]]}, rate={rates[2][best]:.1%}')
+    for component, values, label in zip(('x', 'z', 'total'), rates, ('X non-convergence rate', 'Z non-convergence rate', 'Total decoding failure rate')):
+        fig, ax = plt.subplots(figsize=(8, 6))
+        im = ax.imshow(values, origin='lower', cmap='viridis_r', aspect='auto', vmin=0, vmax=1)
+        fig.colorbar(im, ax=ax, label=label)
+        ax.set_xticks(np.arange(len(scale_range)), labels=scale_range)
+        ax.set_yticks(np.arange(len(alpha_range)), labels=alpha_range)
+        ax.set(title=f'{label} (p={p}, N={num_trials})', xlabel='Scaling factor', ylabel='Initial adaptive alpha')
+        for i in range(len(alpha_range)):
+            for j in range(len(scale_range)):
+                ax.text(j, i, f'{values[i,j]:.2f}', ha='center', va='center', color='white' if values[i,j] > 0.5 else 'black')
+        finish_plot(fig, _create_output_path(f'method_2_heatmap_{component}', 'png', out), show)
+    print('\n=== 方法二：最佳 AD+SF 參數（最低總失敗率，同分取第一格） ===')
+    print(f'ad_alpha = {alpha_range[best[0]]:.2f}')
+    print(f'ad_scale = {scale_range[best[1]]:.2f}')
+    print(f'ad_max_iter = {max_iter}')
+    print(f'總失敗率 = {rates[2][best]:.2%}')
+    print('請手動將以上參數填入 run_method_3_comparison()。')
+    return float(alpha_range[best[0]]), float(scale_range[best[1]])
+
+
+# 方法三：手動填入方法二與方法四選出的參數，不再自動調參。
+def run_method_3_comparison(choice, p=0.09, num_trials=1000,
+                            seed=2027, filtered=False, out=None):
+    ad_alpha = 0.68       # 方法二選出的 alpha
+    ad_scale = 1.0       # 方法二選出的 scaling factor
+    ad_max_iter = 100    # 應與方法二的 max_iter 相同
+    osd_max_iter = 50    # 方法四選出的 max_iter（目前只是預設值）
+    modes = [
+        dict(name='Scaling + Adaptive Damping', alpha=ad_alpha, scale=ad_scale,
+             adaptive=True, osd=False, max_iter=ad_max_iter),
+        dict(name='Standard BP + OSD-0', alpha=1.0, scale=1.0,
+             adaptive=False, osd=True, max_iter=osd_max_iter),
+    ]
+    print('\n=== 方法三：固定參數 AD+SF vs BP+OSD-0 ===')
+    return evaluate_modes(BBCodeStructure(choice), choice, p, num_trials,
+                          seed, filtered, out, modes, 3)
+
+
+# 方法四：同一批調參樣本，測試各種 BP 迭代上限。
+def run_method_4_osd_scan(choice, p=0.09, num_trials=1000,
+                          seed=2026, filtered=False, out=None, show=True):
+    iter_candidates = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100]  # 可手動修改
+    candidates = sorted(set(iter_candidates))
+    if not candidates or min(candidates) < 1:
+        raise ValueError('max_iter 候選值必須為正整數')
+    modes = [dict(name=f'BP+OSD-0 (T={t})', alpha=1.0, scale=1.0,
+                  adaptive=False, osd=True, max_iter=t) for t in candidates]
+    print('\n=== 方法四：BP+OSD-0 max_iter 搜尋 ===')
+    stats = evaluate_modes(BBCodeStructure(choice), choice, p, num_trials,
+                           seed, filtered, out, modes, 4)
+    ler = [stats[m['name']][1]/num_trials for m in modes]
+    failure = [sum(stats[m['name']][:2])/num_trials for m in modes]
+    latency = [1000*stats[m['name']][4]/num_trials for m in modes]
+    fig, ax = plt.subplots(figsize=(9, 5))
+    ax.plot(candidates, np.array(ler)*100, 'o-', label='Logical error rate')
+    ax.plot(candidates, np.array(failure)*100, 'x--', label='Total failure rate')
+    ax.set(xlabel='BP max_iter', ylabel='Error rate (%)', xticks=candidates)
+    ax.grid(alpha=0.3)
+    ax2 = ax.twinx()
+    ax2.plot(candidates, latency, 's-', color='tab:orange', label='Mean latency')
+    ax2.set_ylabel('Mean decode latency (ms/sample)')
+    lines = ax.get_lines() + ax2.get_lines()
+    ax.legend(lines, [line.get_label() for line in lines])
+    finish_plot(fig, _create_output_path('method_4_osd_scan', 'png', out), show)
+    return stats
+
+
+def evaluate_modes(code, choice, p, num_trials, seed, filtered, out, modes, method):
+    samples = make_samples(code, p, num_trials, seed, filtered)
+    stats = {}
+    outcomes = {}
+    for mode in modes:
+        dx = make_decoder(code.H_Z, p, mode['max_iter'], mode)
+        dz = make_decoder(code.H_X, p, mode['max_iter'], mode)
+        nc = le = parallel = sequential = bp_fail = osd_calls = osd_samples = osd_rescued = 0
+        elapsed = 0.0
+        failed = []
+        # Warm up decoders outside timing; use same input but discard output.
+        dx.decode(dx.H.toarray()[:, 0]); dz.decode(dz.H.toarray()[:, 0])
+        for i, (ex, ez, sx, sz) in enumerate(samples, 1):
+            start = time.perf_counter()
+            cx, okx, ix = dx.decode(sx)
+            cz, okz, iz = dz.decode(sz)
+            elapsed += time.perf_counter()-start
+            parallel += max(ix, iz)
+            sequential += ix + iz
+            bp_fail += not (dx.bp_converged and dz.bp_converged)
+            used = dx.osd_used or dz.osd_used
+            osd_calls += int(dx.osd_used) + int(dz.osd_used)
+            osd_samples += int(used)
+            # syndrome 一致才可以用 logical operator 排除 trivial error。
+            bad = True
+            if not (okx and okz):
+                nc += 1
+            elif logical_failure(code, ex, ez, cx, cz):
+                le += 1
+            else:
+                bad = False
+                osd_rescued += int(used)
+            failed.append(bad)
+            if i % 25 == 0:
+                print(f"{mode['name']}: {i}/{num_trials}")
+        name = mode['name']
+        outcomes[name] = np.array(failed, dtype=bool)
+        stats[name] = (nc, le, parallel, sequential, elapsed, bp_fail, osd_calls, osd_samples, osd_rescued)
+    # Markdown 報告：依照用途拆分表格，不儲存逐組調參紀錄。
+    def table(headers, rows):
+        return [
+            '| ' + ' | '.join(headers) + ' |',
+            '| ' + ' | '.join([':---'] + ['---:'] * (len(headers)-1)) + ' |',
+            *['| ' + ' | '.join(map(str, row)) + ' |' for row in rows],
+            '',
+        ]
+
+    title = 'AD+SF 與 BP+OSD-0 固定參數比較' if method == 3 else 'BP+OSD-0 max_iter 搜尋'
+    report = [f'# 方法{method}：{title}', '', '## 1. 實驗設定', '']
+    report += table(['項目', '設定值'], [
+        ('BB code', str(code.parameters)), ('Backend', BACKEND), ('OSD 排序', '原始 LLR，stable，不做四捨五入'), ('實體錯誤率 p', f'{p:.2%}'),
+        ('正式測試樣本數' if method == 3 else '調參樣本數', num_trials),
+        ('正式測試 seed' if method == 3 else '調參 seed', seed),
+        ('樣本篩選', '至少一個非零 syndrome' if filtered else '不篩選'),
+    ])
+    report += ['## 2. 固定參數' if method == 3 else '## 2. 候選參數', '']
+    report += table(['解碼方法', 'Max iter', '初始 alpha', 'Scale', 'AD', 'OSD-0'], [
+        (m['name'], m['max_iter'], f"{m['alpha']:.2f}", f"{m['scale']:.2f}",
+         '是' if m['adaptive'] else '否', '是' if m.get('osd', False) else '否') for m in modes
+    ])
+    report += ['## 3. 解碼準確率', '']
+    report += table(['解碼方法', '未收斂率', 'Logical error rate', '總失敗率', '成功率'], [
+        (name, f'{nc/num_trials:.2%}', f'{le/num_trials:.2%}',
+         f'{(nc+le)/num_trials:.2%}', f'{(num_trials-nc-le)/num_trials:.2%}')
+        for name, (nc, le, par, seq, elapsed, bp_fail, calls, used, rescued) in stats.items()
+    ])
+    report += ['## 4. 解碼效率', '']
+    report += table(['解碼方法', '平均 Max iter (X/Z)', '平均 Sum iter (X+Z)', '平均 CPU 時間 (ms/樣本)'], [
+        (name, f'{par/num_trials:.2f}', f'{seq/num_trials:.2f}', f'{1000*elapsed/num_trials:.3f}')
+        for name, (nc, le, par, seq, elapsed, bp_fail, calls, used, rescued) in stats.items()
+    ])
+    if method in (3, 4):
+        report += ['## 5. OSD 使用統計', '']
+        report += table(['解碼方法', 'BP 未收斂率', 'OSD 呼叫次數', 'OSD 觸發樣本數', 'OSD 觸發後成功樣本數'], [
+            (name, f'{bp_fail/num_trials:.2%}', calls, used, rescued)
+            for name, (nc, le, par, seq, elapsed, bp_fail, calls, used, rescued) in stats.items()
+        ])
+    if method == 3:
+        ad = outcomes['Scaling + Adaptive Damping']
+        osd = outcomes['Standard BP + OSD-0']
+        report += ['## 6. 相同樣本配對比較', '']
+        report += table(['AD 結果', 'BP+OSD-0 結果', '樣本數', '占比'], [
+            (a, b, count, f'{count/num_trials:.2%}') for a, b, count in [
+                ('成功', '成功', np.count_nonzero(~ad & ~osd)),
+                ('成功', '失敗', np.count_nonzero(~ad & osd)),
+                ('失敗', '成功', np.count_nonzero(ad & ~osd)),
+                ('失敗', '失敗', np.count_nonzero(ad & osd)),
+            ]
+        ])
+        report += [f'**總失敗率差異（OSD − AD）：{100*(osd.mean()-ad.mean()):+.2f} 個百分點**', '',
+                   '負值代表 BP+OSD-0 的總失敗率較低。', '']
+    if method == 4:
+        # 優先最低總失敗率（避免未收斂被誤認為低 LER），同分取最低實測延遲。
+        best = min(modes, key=lambda m: (sum(stats[m['name']][:2]),
+                                          stats[m['name']][4], m['max_iter']))
+        nc, le, _, _, elapsed, *_ = stats[best['name']]
+        report += ['## 6. 建議 max_iter', '',
+                   f"**max_iter = {best['max_iter']}**", '',
+                   f'- Logical error rate：{le/num_trials:.2%}',
+                   f'- 總失敗率：{(nc+le)/num_trials:.2%}',
+                   f'- 平均延遲：{1000*elapsed/num_trials:.3f} ms/樣本',
+                   '- 選擇規則：最低總失敗率優先，同分取最低實測平均延遲，再取較小 max_iter。',
+                   '- 請依表格權衡速度與錯誤率，再手動填入方法三。', '']
+    report += [f'## 7. 指標說明' , '',
+               '- 未收斂率：最終至少一個 X/Z syndrome 不一致的樣本比例。',
+               '- Logical error rate：syndrome 一致但仍有 logical error 的樣本數除以全部測試樣本數。',
+               '- 總失敗率 = 未收斂率 + Logical error rate。',
+               '- 成功率 = 1 − 總失敗率。',
+               '- Max iter：每個樣本 X/Z 迭代次數的最大值，再取平均；不代表實際平行執行時間。',
+               '- Sum iter：每個樣本 X/Z 迭代次數的總和，再取平均。兩項迭代指標均不包含 OSD 消去運算。',
+               '- CPU 時間：X/Z 依序解碼的平均時間，包含 OSD，不含 decoder 建構與 logical error 檢查。']
+    if method in (3, 4):
+        report += ['- BP 未收斂率：使用 OSD 前，至少一個 X/Z 分量的 BP 未收斂。',
+                   '- OSD 呼叫次數：X/Z 分量分開計算，同一樣本最多呼叫兩次。',
+                   '- OSD 觸發樣本數：至少一個分量使用 OSD 的樣本數。',
+                   '- OSD 觸發後成功樣本數：使用 OSD 且最終兩個分量均成功、無 logical error 的樣本數。']
+    text = '\n'.join(report)
+    print(text)
+    path = _create_output_path(f'method_{method}_{"osd_comparison" if method == 3 else "osd_scan"}_{"filtered" if filtered else "all"}', 'md', out)
+    path.write_text(text+'\n', encoding='utf-8')
+    print(f'Markdown 結果已儲存至：{path}')
+    return stats
+
+
+def main():
+    # 共用實驗設定：直接修改程式，不需要命令列參數。
+    p = 0.09
+    filtered = False
+    tune_seed = 2026
+    test_seed = 2025
+    if tune_seed == test_seed:
+        raise ValueError('調參與正式測試 seed 必須不同')
+
+    for key, preset in PRESETS.items():
+        print(key, 'BB', preset[-1], 'l,m=', preset[:2])
+    while True:
+        choice = input('選擇 BB code：').strip()
+        if choice in PRESETS:
+            break
+        print('無效 BB code 選項，請重新輸入。')
+    while True:
+        print('\n1. LLR 軌跡追蹤\n2. AD+SF 參數熱力圖\n3. AD+SF vs BP+OSD-0 正式比較\n4. BP+OSD-0 max_iter 搜尋\n5. 離開')
+        method = input('選擇方法：').strip()
+        if method == '1':
+            run_method_1_trajectory_tracking(choice, p=p)
+        elif method == '2':
+            run_method_2_heatmap_scan(choice, p=p, seed=tune_seed, filtered=filtered)
+        elif method == '3':
+            run_method_3_comparison(choice, p=p, seed=test_seed, filtered=filtered)
+        elif method == '4':
+            run_method_4_osd_scan(choice, p=p, seed=tune_seed, filtered=filtered)
+        elif method == '5':
+            break
+        else:
+            print('輸入錯誤')
+
+
+if __name__ == '__main__':
+    main()
