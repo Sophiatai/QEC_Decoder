@@ -13,6 +13,7 @@ MODES = [
 ]
 METHOD_2_SEED_COUNT = 5
 METHOD_2_MAX_TOTAL_FAILURE_RATE = 0.26
+METHOD_3_SEED_COUNT = 10
 
 
 def _create_output_path(method_name, extension, out=None):
@@ -118,18 +119,22 @@ def run_method_1_trajectory_tracking(choice, p=0.09, max_iter=100, min_sign_chan
     finish_plot(fig, _create_output_path('method_1_llr_trajectory', 'png', out), show)
 
 
-def make_samples(code, p, num_trials, seed, filtered=False):
+def make_samples(code, p, num_trials, seed, filtered=False, unlimited_attempts=False):
     if num_trials < 1 or (filtered and p == 0):
-        raise ValueError('num_trials 必須為正；p=0 不可篩選非零 syndrome')
+        raise ValueError('num_trials 必須為正；p=0 不可篩選 syndrome weight >= 3')
+    if filtered and (code.H_X.shape[0] < 3 or code.H_Z.shape[0] < 3):
+        raise ValueError('X、Z syndrome 的長度都必須至少為 3 才能使用此篩選條件')
     rng = np.random.default_rng(seed)
     samples = []
     attempts = 0
     while len(samples) < num_trials:
         attempts += 1
-        if attempts > max(10000, num_trials*1000):
+        if not unlimited_attempts and attempts > max(10000, num_trials*1000):
             raise RuntimeError('有效樣本過少，請檢查 p 或篩選條件')
         sample = generate_error(code, p, rng)
-        if filtered and not (sample[2].any() or sample[3].any()):
+        if filtered and (sample[2].sum() < 3 or sample[3].sum() < 3):
+            if unlimited_attempts and attempts % 100000 == 0:
+                print(f'篩選中：已嘗試 {attempts} 次，取得 {len(samples)}/{num_trials} 筆有效樣本')
             continue
         samples.append(sample)
     return samples
@@ -174,7 +179,7 @@ def write_method_2_seed_failure_report(choice, p, num_trials, max_iter,
         f'- 每個 seed 樣本數：{num_trials}',
         f'- Max iter：{max_iter}',
         f'- Seed：{", ".join(map(str, seeds))}',
-        f'- 樣本篩選：{"至少一個非零 syndrome" if filtered else "不篩選"}',
+        f'- 樣本篩選：{"X、Z syndrome 各至少 3 個 1" if filtered else "不篩選"}',
         f'- 總失敗率門檻：< {METHOD_2_MAX_TOTAL_FAILURE_RATE:.2%}',
         '',
         '總失敗率 = 未收斂樣本數 + syndrome 收斂但有 logical error 的樣本數，再除以全部樣本數。',
@@ -250,21 +255,200 @@ def run_method_2_heatmap_scan(choice, p=0.09, num_trials=1000, max_iter=100,
 
 
 # 方法三：手動填入方法二與方法四選出的參數，不再自動調參。
-def run_method_3_comparison(choice, p=0.09, num_trials=1000,
-                            seed=2027, filtered=False, out=None):
-    ad_alpha = 0.68       # 方法二選出的 alpha
+def run_method_3_comparison(choice, p=0.09, num_trials=10000,
+                            tune_seed=2016, filtered=False, out=None, seed=None):
+    if seed is not None:
+        tune_seed = seed
+    choice_parameters = {
+        '1': (0.6, 2),
+        '2': (0.7, 3),
+        '3': (0.8, 5),
+    }
+    if choice not in choice_parameters:
+        raise ValueError(f'無效的 BB code choice：{choice}')
+    ad_alpha, osd_max_iter = choice_parameters[choice]
     ad_scale = 1.0       # 方法二選出的 scaling factor
     ad_max_iter = 100    # 應與方法二的 max_iter 相同
-    osd_max_iter = 50    # 方法四選出的 max_iter（目前只是預設值）
+    standard_bp_max_iter = ad_max_iter  # 可改為獨立的標準 BP 迭代上限
     modes = [
         dict(name='Scaling + Adaptive Damping', alpha=ad_alpha, scale=ad_scale,
              adaptive=True, osd=False, max_iter=ad_max_iter),
+        dict(name='Standard BP', alpha=1.0, scale=1.0,
+             adaptive=False, osd=False, max_iter=standard_bp_max_iter),
         dict(name='Standard BP + OSD-0', alpha=1.0, scale=1.0,
              adaptive=False, osd=True, max_iter=osd_max_iter),
     ]
-    print('\n=== 方法三：固定參數 AD+SF vs BP+OSD-0 ===')
-    return evaluate_modes(BBCodeStructure(choice), choice, p, num_trials,
-                          seed, filtered, out, modes, 3)
+    code = BBCodeStructure(choice)
+    seed_stats = {}
+    print(f'\n=== 方法三：固定參數 AD+SF vs Standard BP vs BP+OSD-0 '
+          f'[10 seeds: {tune_seed}-{tune_seed + METHOD_3_SEED_COUNT - 1}] ===')
+    for i in range(METHOD_3_SEED_COUNT):
+        seed = tune_seed + i
+        print(f'\n--- 方法三 seed={seed} ({i + 1}/{METHOD_3_SEED_COUNT}) ---')
+        samples = make_samples(code, p, num_trials, seed, filtered,
+                               unlimited_attempts=True)
+        if len(samples) != num_trials:
+            raise RuntimeError(
+                f'seed={seed} 有效樣本數錯誤：預期 {num_trials}，實際 {len(samples)}')
+        seed_stats[seed] = evaluate_modes(code, choice, p, num_trials,
+                                          seed, filtered, out, modes, 3,
+                                          samples=samples)
+    write_method_3_seed_summary(code, choice, p, num_trials, tune_seed,
+                                filtered, out, modes, seed_stats)
+    return seed_stats
+
+
+def write_method_3_seed_summary(code, choice, p, num_trials, tune_seed,
+                                filtered, out, modes, seed_stats):
+    seeds = sorted(seed_stats)
+
+    def table(headers, rows):
+        return [
+            '| ' + ' | '.join(headers) + ' |',
+            '| ' + ' | '.join([':---'] + ['---:'] * (len(headers)-1)) + ' |',
+            *['| ' + ' | '.join(map(str, row)) + ' |' for row in rows],
+            '',
+        ]
+
+    report = [
+        '# 方法三：十個 seed 統整比較',
+        '',
+        '## 1. 實驗設定',
+        '',
+    ]
+    report += table(['項目', '設定值'], [
+        ('BB code', str(code.parameters)),
+        ('Backend', BACKEND),
+        ('實體錯誤率 p', f'{p:.2%}'),
+        ('每個 seed 樣本數', num_trials),
+        ('Seed 範圍', f'{tune_seed}-{tune_seed + METHOD_3_SEED_COUNT - 1}'),
+        ('Seed 列表', ', '.join(map(str, seeds))),
+        ('樣本篩選', 'X、Z syndrome 各至少 3 個 1' if filtered else '不篩選'),
+        ('OSD 排序', '原始 LLR，stable，不做四捨五入'),
+    ])
+    report += ['## 2. 固定參數', '']
+    report += table(['解碼方法', 'Max iter', '初始 alpha', 'Scale', 'AD', 'OSD-0'], [
+        (m['name'], m['max_iter'], f"{m['alpha']:.2f}", f"{m['scale']:.2f}",
+         '是' if m['adaptive'] else '否', '是' if m.get('osd', False) else '否')
+        for m in modes
+    ])
+
+    report += ['## 3. 十個 seed 總失敗率', '']
+    headers = ['Seed'] + [m['name'] for m in modes]
+    rows = []
+    for seed in seeds:
+        values = []
+        for mode in modes:
+            nc, le, *_ = seed_stats[seed][mode['name']]
+            values.append(f'{(nc + le) / num_trials:.2%}')
+        rows.append([seed, *values])
+    report += table(headers, rows)
+
+    report += ['## 4. 十個 seed 平均準確率與效率', '']
+    accuracy_rows = []
+    efficiency_rows = []
+    osd_rows = []
+    for mode in modes:
+        name = mode['name']
+        nc_rates = []
+        le_rates = []
+        total_rates = []
+        success_rates = []
+        par_iters = []
+        seq_iters = []
+        elapsed_rates = []
+        bp_fail_rates = []
+        osd_calls = []
+        osd_samples = []
+        osd_rescued = []
+        for seed in seeds:
+            nc, le, par, seq, elapsed, bp_fail, calls, used, rescued = seed_stats[seed][name]
+            nc_rates.append(nc / num_trials)
+            le_rates.append(le / num_trials)
+            total_rates.append((nc + le) / num_trials)
+            success_rates.append((num_trials - nc - le) / num_trials)
+            par_iters.append(par / num_trials)
+            seq_iters.append(seq / num_trials)
+            elapsed_rates.append(1000 * elapsed / num_trials)
+            bp_fail_rates.append(bp_fail / num_trials)
+            osd_calls.append(calls / num_trials)
+            osd_samples.append(used / num_trials)
+            osd_rescued.append(rescued / num_trials)
+        accuracy_rows.append([
+            name,
+            f'{np.mean(nc_rates):.2%}',
+            f'{np.mean(le_rates):.2%}',
+            f'{np.mean(total_rates):.2%}',
+            f'{np.mean(success_rates):.2%}',
+        ])
+        efficiency_rows.append([
+            name,
+            f'{np.mean(par_iters):.2f}',
+            f'{np.mean(seq_iters):.2f}',
+            f'{np.mean(elapsed_rates):.3f}',
+        ])
+        osd_rows.append([
+            name,
+            f'{np.mean(bp_fail_rates):.2%}',
+            f'{np.mean(osd_calls):.2f}',
+            f'{np.mean(osd_samples):.2f}',
+            f'{np.mean(osd_rescued):.2f}',
+        ])
+    report += table(
+        ['解碼方法', '平均未收斂率', '平均 Logical error rate',
+         '平均總失敗率', '平均成功率'],
+        accuracy_rows)
+    report += ['### 平均解碼效率', '']
+    report += table(
+        ['解碼方法', '平均 Max iter (X/Z)', '平均 Sum iter (X+Z)',
+         '平均 CPU 時間 (ms/樣本)'],
+        efficiency_rows)
+    report += ['### 平均 OSD 使用統計', '']
+    report += table(
+        ['解碼方法', 'BP 未收斂率', '每樣本 OSD 呼叫次數',
+         '每樣本 OSD 觸發數', '每樣本 OSD 成功救援數'],
+        osd_rows)
+
+    report += ['## 5. 三種方法的總失敗率差異', '']
+    difference_rows = []
+    pairs = (
+        ('Standard BP', 'Scaling + Adaptive Damping'),
+        ('Standard BP + OSD-0', 'Scaling + Adaptive Damping'),
+        ('Standard BP + OSD-0', 'Standard BP'),
+    )
+    for second_name, first_name in pairs:
+        differences = []
+        for seed in seeds:
+            nc1, le1, *_ = seed_stats[seed][first_name]
+            nc2, le2, *_ = seed_stats[seed][second_name]
+            differences.append(((nc2 + le2) - (nc1 + le1)) / num_trials)
+        difference_rows.append([
+            f'{second_name} − {first_name}',
+            f'{np.mean(differences) * 100:+.2f}',
+            f'{np.min(differences) * 100:+.2f}',
+            f'{np.max(differences) * 100:+.2f}',
+        ])
+    report += table(['比較', '平均差異 (百分點)', '最小差異', '最大差異'],
+                    difference_rows)
+    report += [
+        '',
+        '負值代表後者的總失敗率較低。',
+        '',
+        '## 6. 個別 seed 報告',
+        '',
+    ]
+    for seed in seeds:
+        report.append(
+            f'- seed {seed}：'
+            f'`method_3_osd_comparison_{"filtered" if filtered else "all"}_seed_{seed}.md`')
+    text = '\n'.join(report)
+    path = _create_output_path(
+        f'method_3_osd_comparison_{"filtered" if filtered else "all"}'
+        f'_ten_seeds_{tune_seed}_{tune_seed + METHOD_3_SEED_COUNT - 1}',
+        'md', out)
+    path.write_text(text + '\n', encoding='utf-8')
+    print(f'十 seed 統整 Markdown 結果已儲存至：{path}')
+    return path
 
 
 # 方法四：同一批調參樣本，測試各種 BP 迭代上限。
@@ -296,8 +480,13 @@ def run_method_4_osd_scan(choice, p=0.09, num_trials=1000,
     return stats
 
 
-def evaluate_modes(code, choice, p, num_trials, seed, filtered, out, modes, method):
-    samples = make_samples(code, p, num_trials, seed, filtered)
+def evaluate_modes(code, choice, p, num_trials, seed, filtered, out, modes, method,
+                   samples=None):
+    if samples is None:
+        samples = make_samples(code, p, num_trials, seed, filtered)
+    if len(samples) != num_trials:
+        raise RuntimeError(
+            f'評估樣本數錯誤：預期 {num_trials}，實際 {len(samples)}')
     stats = {}
     outcomes = {}
     for mode in modes:
@@ -343,13 +532,13 @@ def evaluate_modes(code, choice, p, num_trials, seed, filtered, out, modes, meth
             '',
         ]
 
-    title = 'AD+SF 與 BP+OSD-0 固定參數比較' if method == 3 else 'BP+OSD-0 max_iter 搜尋'
+    title = 'AD+SF、Standard BP 與 BP+OSD-0 固定參數比較' if method == 3 else 'BP+OSD-0 max_iter 搜尋'
     report = [f'# 方法{method}：{title}', '', '## 1. 實驗設定', '']
     report += table(['項目', '設定值'], [
         ('BB code', str(code.parameters)), ('Backend', BACKEND), ('OSD 排序', '原始 LLR，stable，不做四捨五入'), ('實體錯誤率 p', f'{p:.2%}'),
         ('正式測試樣本數' if method == 3 else '調參樣本數', num_trials),
         ('正式測試 seed' if method == 3 else '調參 seed', seed),
-        ('樣本篩選', '至少一個非零 syndrome' if filtered else '不篩選'),
+        ('樣本篩選', 'X、Z syndrome 各至少 3 個 1' if filtered else '不篩選'),
     ])
     report += ['## 2. 固定參數' if method == 3 else '## 2. 候選參數', '']
     report += table(['解碼方法', 'Max iter', '初始 alpha', 'Scale', 'AD', 'OSD-0'], [
@@ -375,18 +564,27 @@ def evaluate_modes(code, choice, p, num_trials, seed, filtered, out, modes, meth
         ])
     if method == 3:
         ad = outcomes['Scaling + Adaptive Damping']
+        standard_bp = outcomes['Standard BP']
         osd = outcomes['Standard BP + OSD-0']
         report += ['## 6. 相同樣本配對比較', '']
-        report += table(['AD 結果', 'BP+OSD-0 結果', '樣本數', '占比'], [
-            (a, b, count, f'{count/num_trials:.2%}') for a, b, count in [
-                ('成功', '成功', np.count_nonzero(~ad & ~osd)),
-                ('成功', '失敗', np.count_nonzero(~ad & osd)),
-                ('失敗', '成功', np.count_nonzero(ad & ~osd)),
-                ('失敗', '失敗', np.count_nonzero(ad & osd)),
-            ]
-        ])
-        report += [f'**總失敗率差異（OSD − AD）：{100*(osd.mean()-ad.mean()):+.2f} 個百分點**', '',
-                   '負值代表 BP+OSD-0 的總失敗率較低。', '']
+        for first_name, first, second_name, second in (
+            ('AD+SF', ad, 'Standard BP', standard_bp),
+            ('AD+SF', ad, 'Standard BP+OSD-0', osd),
+            ('Standard BP', standard_bp, 'Standard BP+OSD-0', osd),
+        ):
+            report += [f'### {first_name} vs {second_name}', '']
+            report += table([f'{first_name} 結果', f'{second_name} 結果', '樣本數', '占比'], [
+                (a, b, count, f'{count/num_trials:.2%}') for a, b, count in [
+                    ('成功', '成功', np.count_nonzero(~first & ~second)),
+                    ('成功', '失敗', np.count_nonzero(~first & second)),
+                    ('失敗', '成功', np.count_nonzero(first & ~second)),
+                    ('失敗', '失敗', np.count_nonzero(first & second)),
+                ]
+            ])
+        report += [f'**總失敗率差異（Standard BP − AD+SF）：{100*(standard_bp.mean()-ad.mean()):+.2f} 個百分點**',
+                   f'**總失敗率差異（BP+OSD-0 − AD+SF）：{100*(osd.mean()-ad.mean()):+.2f} 個百分點**',
+                   f'**總失敗率差異（BP+OSD-0 − Standard BP）：{100*(osd.mean()-standard_bp.mean()):+.2f} 個百分點**', '',
+                   '負值代表後者的總失敗率較低。', '']
     if method == 4:
         # 優先最低總失敗率（避免未收斂被誤認為低 LER），同分取最低實測延遲。
         best = min(modes, key=lambda m: (sum(stats[m['name']][:2]),
@@ -414,9 +612,15 @@ def evaluate_modes(code, choice, p, num_trials, seed, filtered, out, modes, meth
                    '- OSD 觸發後成功樣本數：使用 OSD 且最終兩個分量均成功、無 logical error 的樣本數。']
     text = '\n'.join(report)
     print(text)
-    path = _create_output_path(f'method_{method}_{"osd_comparison" if method == 3 else "osd_scan"}_{"filtered" if filtered else "all"}', 'md', out)
-    path.write_text(text+'\n', encoding='utf-8')
-    print(f'Markdown 結果已儲存至：{path}')
+    suffix = f'_seed_{seed}' if method == 3 else ''
+    path = _create_output_path(
+        f'method_{method}_{"osd_comparison" if method == 3 else "osd_scan"}'
+        f'_{"filtered" if filtered else "all"}{suffix}',
+        'md', out)
+    # 方法三每個 seed 不再個別生成 MD；十 seed 結果統一由統整報告寫出。
+    if method != 3:
+        path.write_text(text+'\n', encoding='utf-8')
+        print(f'Markdown 結果已儲存至：{path}')
     return stats
 
 
@@ -425,9 +629,7 @@ def main():
     p = 0.09
     filtered = False
     tune_seed = 2026
-    test_seed = 2025
-    if tune_seed == test_seed:
-        raise ValueError('調參與正式測試 seed 必須不同')
+    method_3_tune_seed = 2016
 
     for key, preset in PRESETS.items():
         print(key, 'BB', preset[-1], 'l,m=', preset[:2])
@@ -437,7 +639,7 @@ def main():
             break
         print('無效 BB code 選項，請重新輸入。')
     while True:
-        print('\n1. LLR 軌跡追蹤\n2. AD+SF 參數熱力圖\n3. AD+SF vs BP+OSD-0 正式比較\n4. BP+OSD-0 max_iter 搜尋\n5. 離開')
+        print('\n1. LLR 軌跡追蹤\n2. AD+SF 參數熱力圖\n3. AD+SF vs Standard BP vs BP+OSD-0 正式比較\n4. BP+OSD-0 max_iter 搜尋\n5. 離開')
         method = input('選擇方法：').strip()
         if method == '1':
             run_method_1_trajectory_tracking(choice, p=p)
@@ -455,7 +657,8 @@ def main():
                 choice, p, method_2_num_trials, method_2_max_iter,
                 seed_failure_rates, filtered=filtered)
         elif method == '3':
-            run_method_3_comparison(choice, p=p, seed=test_seed, filtered=filtered)
+            run_method_3_comparison(choice, p=p, tune_seed=method_3_tune_seed,
+                                    filtered=filtered)
         elif method == '4':
             run_method_4_osd_scan(choice, p=p, seed=tune_seed, filtered=filtered)
         elif method == '5':
