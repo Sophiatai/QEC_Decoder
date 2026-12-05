@@ -6,3 +6,4 @@ results_bb_code/**
 !results_bb_code/.gitkeep
 !results_bb_code/**/
 !results_bb_code/**/*.png
+!results_bb_code/**/*.md
