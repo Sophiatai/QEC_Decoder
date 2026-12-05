@@ -3,23 +3,15 @@ from collections import Counter
 import numpy as np
 import networkx as nx
 import matplotlib.pyplot as plt
+from bb_code_visualizer import BBCodeStructure
 
 
 def build_bb(n):
-    l, m = (6, 6) if n == 72 else (12, 6)
-    def shift(k):
-        return np.roll(np.eye(k, dtype=np.uint8), -1, axis=0)
-    x = np.kron(shift(l), np.eye(m, dtype=np.uint8))
-    y = np.kron(np.eye(l, dtype=np.uint8), shift(m))
-    A = (np.linalg.matrix_power(x, 3) + y + y @ y) % 2
-    B = (np.linalg.matrix_power(y, 3) + x + x @ x) % 2
-    H_X = np.hstack((A, B))
-    H_Z = np.hstack((B.T, A.T))
-    assert not np.any((H_X @ H_Z.T) % 2)
-    for H in (H_X, H_Z):
-        assert np.all(H.sum(axis=0) == 3)
-        assert np.all(H.sum(axis=1) == 6)
-    return H_X, H_Z
+    choices = {36: '1', 72: '2', 144: '3'}
+    if n not in choices:
+        raise ValueError(f'Unsupported BB code size: {n}')
+    code = BBCodeStructure(choices[n])
+    return code.H_X, code.H_Z
 
 
 def make_graph(H_X, H_Z, channel='both'):
@@ -80,7 +72,7 @@ def show_local(H_X, H_Z, center=0, depth=2, channel='both', output=None, show=Tr
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
-    p.add_argument('--n', type=int, choices=[72,144], default=144)
+    p.add_argument('--n', type=int, choices=[36,72,144], default=144)
     p.add_argument('--center', type=int, default=0)
     p.add_argument('--depth', type=int, default=2)
     p.add_argument('--channel', choices=['X','Z','both'], default='both')

@@ -8,9 +8,11 @@ from bb_code_visualizer import BBCodeStructure, PRESETS, rref
 MODES = [
     dict(name='Standard BP', alpha=1.0, scale=1.0, adaptive=False, color='red', style='--'),
     dict(name='Scaling Only', alpha=1.0, scale=0.9, adaptive=False, color='orange', style='-.'),
-    dict(name='Adaptive Damping Only', alpha=0.9, scale=1.0, adaptive=True, color='blue', style=':'),
+    dict(name='Adaptive Damping Only', alpha=0.8, scale=1.0, adaptive=True, color='blue', style=':'),
     dict(name='Scaling + Adaptive Damping', alpha=0.9, scale=0.9, adaptive=True, color='green', style='-'),
 ]
+METHOD_2_SEED_COUNT = 5
+METHOD_2_MAX_TOTAL_FAILURE_RATE = 0.26
 
 
 def _create_output_path(method_name, extension, out=None):
@@ -133,8 +135,77 @@ def make_samples(code, p, num_trials, seed, filtered=False):
     return samples
 
 
+def _find_method_2_qualifying_parameters(seed_failure_rates, alpha_range, scale_range,
+                                         max_total_failure_rate):
+    if not 0 <= max_total_failure_rate <= 1:
+        raise ValueError('總失敗率門檻必須介於 0 與 1')
+    if len(seed_failure_rates) != METHOD_2_SEED_COUNT:
+        raise ValueError(f'方法二報告必須包含 {METHOD_2_SEED_COUNT} 個 seed')
+
+    expected_shape = (len(alpha_range), len(scale_range))
+    for seed, values in seed_failure_rates.items():
+        if np.shape(values) != expected_shape:
+            raise ValueError(f'seed={seed} 的總失敗率矩陣形狀錯誤')
+
+    qualifying = []
+    for i, alpha in enumerate(alpha_range):
+        for j, scale in enumerate(scale_range):
+            rates = [float(seed_failure_rates[seed][i, j]) for seed in sorted(seed_failure_rates)]
+            if all(rate < max_total_failure_rate for rate in rates):
+                qualifying.append((float(alpha), float(scale), rates))
+    return qualifying
+
+
+def write_method_2_seed_failure_report(choice, p, num_trials, max_iter,
+                                       seed_failure_rates, filtered=False, out=None):
+    alpha_range = np.round(np.linspace(0.6, 1.0, 5), 2)
+    scale_range = np.round(np.linspace(0.6, 1.0, 5), 2)
+    qualifying = _find_method_2_qualifying_parameters(
+        seed_failure_rates, alpha_range, scale_range, METHOD_2_MAX_TOTAL_FAILURE_RATE)
+    seeds = sorted(seed_failure_rates)
+    report = [
+        '# 方法二：五種 seed 的低總失敗率參數組合',
+        '',
+        '## 實驗設定',
+        '',
+        f'- BB code：{choice}（{BBCodeStructure(choice).parameters}）',
+        f'- Backend：{BACKEND}',
+        f'- 實體錯誤率：{p:.2%}',
+        f'- 每個 seed 樣本數：{num_trials}',
+        f'- Max iter：{max_iter}',
+        f'- Seed：{", ".join(map(str, seeds))}',
+        f'- 樣本篩選：{"至少一個非零 syndrome" if filtered else "不篩選"}',
+        f'- 總失敗率門檻：< {METHOD_2_MAX_TOTAL_FAILURE_RATE:.2%}',
+        '',
+        '總失敗率 = 未收斂樣本數 + syndrome 收斂但有 logical error 的樣本數，再除以全部樣本數。',
+        '',
+        '## 符合條件的 alpha、scale 組合',
+        '',
+    ]
+    if qualifying:
+        headers = ['Alpha', 'Scale'] + [f'總失敗率 seed {seed}' for seed in seeds]
+        report.extend([
+            '| ' + ' | '.join(headers) + ' |',
+            '| ' + ' | '.join(['---:'] * len(headers)) + ' |',
+        ])
+        for alpha, scale, rates in qualifying:
+            row = [f'{alpha:.2f}', f'{scale:.2f}'] + [f'{rate:.2%}' for rate in rates]
+            report.append('| ' + ' | '.join(row) + ' |')
+    else:
+        report.append('沒有任何參數組合在全部五個 seed 中都低於門檻。')
+    report.append('')
+
+    path = _create_output_path(
+        f'method_2_five_seed_total_failure_choice_{choice}_{"filtered" if filtered else "all"}',
+        'md', out)
+    path.write_text('\n'.join(report), encoding='utf-8')
+    print(f'五 seed 總失敗率報告已儲存至：{path}')
+    return path
+
+
 def run_method_2_heatmap_scan(choice, p=0.09, num_trials=1000, max_iter=100,
-                              seed=2026, filtered=False, out=None, show=True):
+                              seed=2026, filtered=False, out=None, show=True,
+                              return_failure_rates=False):
     print(f'\n=== 方法二：參數熱力圖 [p={p}, N={num_trials}, seed={seed}, filtered={filtered}] ===')
     code = BBCodeStructure(choice)
     samples = make_samples(code, p, num_trials, seed, filtered)
@@ -151,7 +222,8 @@ def run_method_2_heatmap_scan(choice, p=0.09, num_trials=1000, max_iter=100,
                 cx, okx, _ = dx.decode(sx)
                 cz, okz, _ = dz.decode(sz)
                 fx += not okx; fz += not okz
-                total_fail += (not (okx and okz)) or logical_failure(code, ex, ez, cx, cz)
+                has_logical_error = (okx and okz) and logical_failure(code, ex, ez, cx, cz)
+                total_fail += (not (okx and okz)) or has_logical_error
             rates[:, i, j] = np.array([fx, fz, total_fail])/len(samples)
             print(f'alpha={alpha:.2f}, scale={scale:.2f}: X={fx/num_trials:.1%}, Z={fz/num_trials:.1%}, total={total_fail/num_trials:.1%}')
     best = np.unravel_index(np.argmin(rates[2]), rates[2].shape)
@@ -166,14 +238,15 @@ def run_method_2_heatmap_scan(choice, p=0.09, num_trials=1000, max_iter=100,
         for i in range(len(alpha_range)):
             for j in range(len(scale_range)):
                 ax.text(j, i, f'{values[i,j]:.2f}', ha='center', va='center', color='white' if values[i,j] > 0.5 else 'black')
-        finish_plot(fig, _create_output_path(f'method_2_heatmap_{component}', 'png', out), show)
+        finish_plot(fig, _create_output_path(f'method_2_heatmap_{component}_{seed}', 'png', out), show)
     print('\n=== 方法二：最佳 AD+SF 參數（最低總失敗率，同分取第一格） ===')
     print(f'ad_alpha = {alpha_range[best[0]]:.2f}')
     print(f'ad_scale = {scale_range[best[1]]:.2f}')
     print(f'ad_max_iter = {max_iter}')
     print(f'總失敗率 = {rates[2][best]:.2%}')
     print('請手動將以上參數填入 run_method_3_comparison()。')
-    return float(alpha_range[best[0]]), float(scale_range[best[1]])
+    result = (float(alpha_range[best[0]]), float(scale_range[best[1]]))
+    return (*result, rates[2]) if return_failure_rates else result
 
 
 # 方法三：手動填入方法二與方法四選出的參數，不再自動調參。
@@ -369,7 +442,18 @@ def main():
         if method == '1':
             run_method_1_trajectory_tracking(choice, p=p)
         elif method == '2':
-            run_method_2_heatmap_scan(choice, p=p, seed=tune_seed, filtered=filtered)
+            seed_failure_rates = {}
+            method_2_num_trials = 1000
+            method_2_max_iter = 100
+            for i in range(METHOD_2_SEED_COUNT):
+                seed = tune_seed + i
+                _, _, seed_failure_rates[seed] = run_method_2_heatmap_scan(
+                    choice, p=p, num_trials=method_2_num_trials,
+                    max_iter=method_2_max_iter, seed=seed, filtered=filtered,
+                    return_failure_rates=True)
+            write_method_2_seed_failure_report(
+                choice, p, method_2_num_trials, method_2_max_iter,
+                seed_failure_rates, filtered=filtered)
         elif method == '3':
             run_method_3_comparison(choice, p=p, seed=test_seed, filtered=filtered)
         elif method == '4':

@@ -2,5 +2,7 @@ __pycache__/
 .pytest_cache/
 *.so
 *.dll
-results_bb_code/*
+results_bb_code/**
 !results_bb_code/.gitkeep
+!results_bb_code/**/
+!results_bb_code/**/*.png

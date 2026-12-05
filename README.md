@@ -39,9 +39,19 @@ python -m benchmarks.compare
 
 純 Python backend 不需編譯 DLL。C 版本禁止 fast-math 並關閉浮點乘加融合，但仍不保證逐位元相同。
 
+## BB code 局部連接圖
+
+`bb_local_graph.py` 支援 choice 1／2／3（36／72／144 qubits），可調整中心 qubit、鄰域深度與顯示的 X/Z checks。例如輸出 choice 1 中心 qubit 0 的局部連接圖：
+
+```powershell
+python bb_local_graph.py --n 36 --center 0 --depth 2 --channel both --output bb_code_36_local_graph.png --no-show
+```
+
+`--n` 接受 `36`、`72` 或 `144`；若省略 `--output`，只顯示圖而不儲存。
+
 ## 實驗操作
 
-選擇 BB code，再選 1 LLR 軌跡、2 AD+SF 參數熱力圖、3 固定參數正式比較、4 OSD max_iter 搜尋、5 離開。方法二完成後印出最佳 alpha/scale；方法四印出候選結果與推薦 max_iter；手動將它們填入 `run_method_3_comparison()`。方法三使用相同 1000 組樣本，各跑一次。方法二、三、四預設不篩選 syndrome。方法三、四輸出 Markdown 至 `results_bb_code/<backend>/`，逐組調參進度留在終端。時間為 X/Z 循序解碼的平均時間（包含 OSD）。
+選擇 BB code，再選 1 LLR 軌跡、2 AD+SF 參數熱力圖、3 固定參數正式比較、4 OSD max_iter 搜尋、5 離開。方法二使用 `tune_seed` 起始的五個連續 seed，各自輸出帶有 `_<seed>` 後綴的熱力圖，並產生五 seed 總失敗率彙整 Markdown。彙整條件門檻可在 `main.py` 的 `METHOD_2_MAX_TOTAL_FAILURE_RATE` 修改（預設 40%，需每個 seed 都嚴格低於門檻）；總失敗率包含未收斂及 syndrome 收斂後的 logical error。方法二也會印出最佳 alpha/scale；方法四印出候選結果與推薦 max_iter；手動將它們填入 `run_method_3_comparison()`。方法三使用相同 1000 組樣本，各跑一次。方法二、三、四預設不篩選 syndrome。方法三、四輸出 Markdown 至 `results_bb_code/<backend>/`，方法二的五 seed 彙整也輸出在該 backend 目錄；逐組調參進度留在終端。時間為 X/Z 循序解碼的平均時間（包含 OSD）。
 
 ## 測試與研究可靠性
 
